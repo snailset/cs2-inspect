@@ -1,6 +1,12 @@
 ﻿param([switch]$OpenPage,[ValidateSet('de_dust2','de_mirage','de_inferno','de_nuke','de_overpass','de_ancient','de_anubis','de_train','de_vertigo','de_cache')][string]$Map='de_dust2')
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\Common.ps1"
+$launchGuard = [Threading.Mutex]::new($false,'Local\CS2InspectGameUpdate')
+$launchOwned = $false
+try {
+    try { $launchOwned = $launchGuard.WaitOne(0) } catch [Threading.AbandonedMutexException] { $launchOwned = $true }
+    if (!$launchOwned) { throw '检视服更新中，请稍后启动。' }
+    if (!$insideUpdateValidation -and (Test-Path -LiteralPath "$base\backups\pending-game-update.txt")) { throw '上次更新中断，请先运行更新检视服查看恢复路径。' }
 if(!(Test-Path -LiteralPath "$base\server\game\csgo\maps\$Map.vpk")){throw 'Map file is missing.'}
 if(!(Test-Path "$base\data\isolation-enabled.json") -or @(Get-NetFirewallProfile -Name Domain,Private,Public|Where-Object {!$_.Enabled}).Count){throw 'Local isolation is not enabled. Run Enable-Local-Isolation.cmd as administrator first.'}
 $policy=New-Object -ComObject HNetCfg.FwPolicy2
@@ -24,3 +30,7 @@ if(!(Has-Process $node "$base\web\server.mjs")){Start-Process $node -ArgumentLis
 Wait-LocalPort 17830 15
 if($OpenPage){Start-Process 'http://127.0.0.1:17830'}
 Write-Output 'Local services started. Panel: http://127.0.0.1:17830'
+} finally {
+    if ($launchOwned) { $launchGuard.ReleaseMutex() }
+    $launchGuard.Dispose()
+}

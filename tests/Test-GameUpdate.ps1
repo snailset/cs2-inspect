@@ -1,4 +1,4 @@
-param([string]$TempRoot='D:\codex')
+﻿param([string]$TempRoot='D:\codex')
 $ErrorActionPreference = 'Stop'
 $fixture = Join-Path $TempRoot ('cs2-update-test-' + [guid]::NewGuid().ToString('N'))
 $base = Join-Path $fixture 'inspect'
@@ -38,6 +38,40 @@ $oldInf = "PatchVersion=1.1$nl" + "ServerVersion=11$nl"
 $newInf = "PatchVersion=1.2$nl" + "ServerVersion=12$nl"
 Put $updater ''
 Copy-Item -LiteralPath "$PSScriptRoot\..\runtime\scripts\Update-Game.ps1" -Destination $updater -Force
+$helper = Join-Path $base 'scripts\Update-CounterStrikeSharp.ps1'
+Copy-Item -LiteralPath "$PSScriptRoot\..\runtime\scripts\Update-CounterStrikeSharp.ps1" -Destination $helper
+# Serve the two tiny package fixtures through the real download/checksum/staging code.
+Add-Content -Encoding UTF8 -LiteralPath $helper -Value @'
+function Invoke-RestMethod($Uri,$TimeoutSec,$ErrorAction) {
+    if (Test-Path "$base\network-error") { throw 'fixture network offline' }
+    $v = if ($Uri -like '*/latest') { [IO.File]::ReadAllText("$base\latest") } else { ($Uri -split '/v')[-1] }
+    $name = "counterstrikesharp-with-runtime-windows-$v.zip"
+    $zip = Get-Item -LiteralPath "$base\$name"
+    $hash = (Get-FileHash -LiteralPath $zip.FullName).Hash
+    if (Test-Path "$base\bad-digest") { $hash = '0' * 64 }
+    @{ tag_name="v$v"; assets=@(@{name=$name;size=$zip.Length;digest="sha256:$hash";browser_download_url="https://github.com/roflmuffin/CounterStrikeSharp/releases/download/v$v/$name"}) }
+}
+function Invoke-WebRequest($Uri,[switch]$UseBasicParsing,$OutFile,$TimeoutSec,$ErrorAction) {
+    Copy-Item -LiteralPath (Join-Path $base ($Uri -split '/')[-1]) -Destination $OutFile
+}
+function Get-InstalledCssVersion($root) { [version][IO.File]::ReadAllText("$root\api\CounterStrikeSharp.API.dll") }
+function Test-UpdatedServer([version]$expected) {
+    if ((Get-InstalledCssVersion $cssRoot) -ne $expected -or (Test-Path "$base\fail-start")) { throw 'fixture startup failed' }
+}
+'@
+$css = "$server\game\csgo\addons\counterstrikesharp"
+$parts = @('api\CounterStrikeSharp.API.dll','bin\win64\counterstrikesharp.dll','gamedata\gamedata.json','dotnet\fixture.dll')
+$protected = @('plugins\WeaponPaints\WeaponPaints.dll','configs\plugins\WeaponPaints\WeaponPaints.json','gamedata\custom.json','shared\local.dll')
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+foreach ($v in '1.0.380','1.0.381') {
+    $pkg = "$fixture\package-$v"
+    foreach ($part in ($parts + $protected)) { Put "$pkg\addons\counterstrikesharp\$part" $v }
+    if ($v -eq '1.0.381') { Put "$pkg\addons\counterstrikesharp\api\new.dll" $v }
+    [IO.Compression.ZipFile]::CreateFromDirectory($pkg,"$base\counterstrikesharp-with-runtime-windows-$v.zip")
+}
+foreach ($part in $parts) { Put "$css\$part" '1.0.380' }
+foreach ($part in $protected) { Put "$css\$part" 'user copy' }
+Put "$base\latest" '1.0.380'
 Put "$base\data\settings.json" (@{sourceGamePath=$source;tempRoot=$cache} | ConvertTo-Json)
 Put "$base\data\outfit-groups.json" 'fixture outfit'
 Put "$base\backups\server-gameinfo-original.gi" $vanilla
@@ -81,6 +115,33 @@ Assert-True (!(Test-Path "$base\backups\game-updates")) 'Wrote a permanent game 
 & $updater
 Assert-True (@(Get-ChildItem -Force -LiteralPath $batches).Count -eq 1) 'Repeat update created an unnecessary backup'
 
+# The Steam game is already synchronized. Only a framework update is available.
+Put "$base\latest" '1.0.381'
+Put "$base\data\database\fixture.ibd" 'private data'
+& $updater -CheckOnly
+Assert-True (([IO.File]::ReadAllText("$css\$($parts[0])") -ceq '1.0.380') -and @(Get-ChildItem -Force $batches).Count -eq 1) 'CSS dry run wrote files'
+Put "$base\network-error" ''
+Expect-Failure { & $updater } 'fixture network offline'
+[IO.File]::Delete("$base\network-error")
+Put "$base\bad-digest" ''
+Expect-Failure { & $updater } 'SHA256|校验失败'
+[IO.File]::Delete("$base\bad-digest")
+Put "$css\$($parts[2])" 'custom gamedata'
+Expect-Failure { & $updater } '自定义框架文件'
+Assert-True ([IO.File]::ReadAllText("$css\$($parts[2])") -ceq 'custom gamedata') 'Custom gamedata overwritten'
+Put "$css\$($parts[2])" '1.0.380'
+Put "$base\fail-start" ''
+Expect-Failure { & $updater } 'fixture startup failed'
+foreach ($part in $parts) { Assert-True ([IO.File]::ReadAllText("$css\$part") -ceq '1.0.380') "Rollback lost $part" }
+Assert-True (!(Test-Path "$css\api\new.dll")) 'Rollback left new framework file'
+[IO.File]::Delete("$base\fail-start")
+& $updater
+foreach ($part in ($parts + 'api\new.dll')) { Assert-True ([IO.File]::ReadAllText("$css\$part") -ceq '1.0.381') "Failed to upgrade $part" }
+foreach ($part in $protected) { Assert-True ([IO.File]::ReadAllText("$css\$part") -ceq 'user copy') "Overwrote $part" }
+Assert-True ([IO.File]::ReadAllText("$base\data\database\fixture.ibd") -ceq 'private data' -and [IO.File]::ReadAllText("$base\data\outfit-groups.json") -ceq 'fixture outfit') 'Lost user data'
+& $updater
+Assert-True (@(Get-ChildItem -Force $batches).Count -eq 1) 'Left download or archive after CSS update'
+
 # Hold the updated map open while the final version-file replacement fails.
 # Recovery must keep the original map available if it cannot put it back.
 Put "$source\$map" 'another map revision'
@@ -100,4 +161,5 @@ try {
 }
 $retained = @(Get-ChildItem -LiteralPath $batches -Directory -Filter '1234-*')
 Assert-True ($retained.Count -eq 1 -and [IO.File]::ReadAllText((Join-Path $retained[0].FullName "server\$map")) -ceq 'new fixture map') 'Partial rollback lost the recovery copy'
+Expect-Failure { & $updater } '上次更新中断'
 Write-Host 'PASS: verified update cleanup, rollback cleanup, recovery copy on blocked rollback, sibling preservation and idempotence.'

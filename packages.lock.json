@@ -10,12 +10,12 @@
       "target": "game"
     },
     {
-      "version": "1.0.380",
-      "bytes": 51981336,
-      "file": "counterstrikesharp-with-runtime-windows-1.0.380.zip",
+      "version": "1.0.381",
+      "bytes": 51961903,
+      "file": "counterstrikesharp-with-runtime-windows-1.0.381.zip",
       "required": true,
-      "sha256": "9a8881f83054a066f3f105d7f97b7c8a683104a4b5a381ea048d6b9a07c11203",
-      "url": "https://github.com/roflmuffin/CounterStrikeSharp/releases/download/v1.0.380/counterstrikesharp-with-runtime-windows-1.0.380.zip",
+      "sha256": "df2167c937686b7f7e9612924f5ecf669be33a666dd7e4c690be6954d40944ac",
+      "url": "https://github.com/roflmuffin/CounterStrikeSharp/releases/download/v1.0.381/counterstrikesharp-with-runtime-windows-1.0.381.zip",
       "target": "game"
     },
     {

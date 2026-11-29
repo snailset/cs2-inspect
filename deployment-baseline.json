@@ -15,8 +15,8 @@
   },
   "overrides": [
     {
-      "reason": "Captured deployed CSS gamedata; only Linux ClientPrint signature differs from v1.0.380 archive. Windows signatures unchanged.",
-      "sha256": "edad399385d8a441db282f2e6cf8eff1aa7af546a3bbc79f01750ac935ee9d73",
+      "reason": "Official CounterStrikeSharp 1.0.381 gamedata from the Windows release archive, verified 2026-11-29.",
+      "sha256": "6fb5586e3cf39d1b4945fe0a020e698f1e74a887264759e423ffe7cb3ea336f9",
       "destination": "server/game/csgo/addons/counterstrikesharp/gamedata/gamedata.json",
       "file": "overrides/counterstrikesharp/gamedata.json"
     }

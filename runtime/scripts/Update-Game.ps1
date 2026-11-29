@@ -6,6 +6,8 @@ $backups = Join-Path $base 'backups'
 $gi = 'game\csgo\gameinfo.gi'
 $versionFile = 'game\csgo\steam.inf'
 $exe = 'game\bin\win64\cs2.exe'
+$cssRoot = Join-Path $server 'game\csgo\addons\counterstrikesharp'
+. "$PSScriptRoot\Update-CounterStrikeSharp.ps1"
 
 function Assert-NoLink([string]$path) {
     while ($path) {
@@ -25,7 +27,8 @@ function Get-Digest([string]$path) {
     finally { $sha.Dispose(); $stream.Dispose() }
 }
 
-function Clear-UpdateBatch {
+function Clear-UpdateBatch([string]$archiveRoot,[string]$batchName) {
+    $archive = Join-Path $archiveRoot $batchName
     try {
         Assert-NoLink $archive
         $path = (Resolve-Path -LiteralPath $archive).ProviderPath
@@ -97,9 +100,18 @@ $manifest = Join-Path (Split-Path -Parent (Split-Path -Parent $source)) 'appmani
 $build = Get-SteamBuild
 $mutex = [Threading.Mutex]::new($false, 'Local\CS2InspectGameUpdate')
 $owned = $false
+$stage = $null
 try {
     try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
     if (!$owned) { throw '另一个检视服更新正在进行。' }
+    $marker = Join-Path $backups 'pending-game-update.txt'
+    Assert-NoLink $marker
+    if ([IO.File]::Exists($marker)) { throw "上次更新中断，请检查恢复目录：$([IO.File]::ReadAllText($marker))。恢复后移除 $marker 再运行。" }
+    $installed = Get-InstalledCssVersion $cssRoot
+    try { $release = Get-CssRelease } catch { throw "无法检查 CounterStrikeSharp 官方稳定版，请检查网络后重试。原因：$_" }
+    $upgrade = $release.Version -gt $installed
+    $expected = if ($upgrade) { $release.Version } else { $installed }
+    Write-Host "CounterStrikeSharp 本机 $installed，官方稳定版 $($release.Version)。"
 
     $upstreamPath = Join-Path $backups 'gameinfo-upstream.gi'
     $reference = $upstreamPath
@@ -162,7 +174,33 @@ try {
         Add-Entry "$source\$versionFile" $serverInf "server\$versionFile" $null
     }
     if ((Get-SteamBuild) -ne $build) { throw '扫描期间 Steam 版本发生变化，请重新运行。' }
-    if (!$entries.Count) { Write-Host "检视服已是 $version，无需复制。"; return }
+    if (!$entries.Count -and !$upgrade) { Write-Host "CS2 $version 和 CounterStrikeSharp $installed 无需更新。"; return }
+    if ($CheckOnly) {
+        Write-Host "待同步游戏文件：$($entries.Count)。"
+        $entries | ForEach-Object { Write-Output $_.Name }
+        if ($upgrade) { Write-Host "待升级 CounterStrikeSharp：$installed → $expected。" }
+        return
+    }
+    function Assert-Stopped {
+        foreach ($p in @(Get-Process -Name cs2 -ErrorAction SilentlyContinue)) {
+            if (!$p.Path -or $p.Path -in @("$server\$exe","$source\$exe")) { throw '请先退出 CS2，并在检视网页停止检视服务，再运行更新。' }
+        }
+    }
+    Assert-Stopped
+    $tempRoot = if ($config.tempRoot) { $config.tempRoot } else { 'D:\codex' }
+    $archiveRoot = [IO.Path]::GetFullPath((Join-Path $tempRoot 'cs2-inspect-game-updates'))
+    foreach ($protected in @($source,$base)) {
+        if (($archiveRoot+'\').StartsWith($protected+'\', [StringComparison]::OrdinalIgnoreCase)) { throw '临时备份目录位于安装目录中。' }
+    }
+    Assert-NoLink $archiveRoot
+    $batchName = "$build-" + [guid]::NewGuid().ToString('N')
+    if ($upgrade) {
+        $stageName = "$batchName-packages"
+        $stage = Join-Path $archiveRoot $stageName
+        [IO.Directory]::CreateDirectory($stage) | Out-Null
+        Write-Host "正在校验官方安装包并准备升级至 $expected……"
+        Add-CssFiles $installed $release $stage
+    }
     $bytes = 0L
     $backupBytes = 0L
     $growth = 0L
@@ -174,30 +212,17 @@ try {
         $growth += [Math]::Max(0L, [long]($size - $oldSize))
     }
     Write-Host ('需同步 {0} 个文件，共 {1:N2} GiB。' -f $entries.Count, ($bytes / 1GB))
-    if ($CheckOnly) { $entries | ForEach-Object { Write-Output $_.Name }; return }
-
-    function Assert-Stopped {
-        foreach ($p in @(Get-Process -Name cs2 -ErrorAction SilentlyContinue)) {
-            if (!$p.Path -or $p.Path -in @("$server\$exe","$source\$exe")) { throw '请先退出 CS2，并在检视网页停止检视服务，再运行更新。' }
-        }
-    }
     Assert-Stopped
-    $tempRoot = if ($config.tempRoot) { $config.tempRoot } else { 'D:\codex' }
-    $archiveRoot = [IO.Path]::GetFullPath((Join-Path $tempRoot 'cs2-inspect-game-updates'))
-    foreach ($protected in @($source,$server)) {
-        if (($archiveRoot+'\').StartsWith($protected+'\', [StringComparison]::OrdinalIgnoreCase)) { throw '临时备份目录位于游戏目录中。' }
-    }
-    Assert-NoLink $archiveRoot
     $serverDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($base))
     $backupDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($archiveRoot))
     if ($serverDrive.Name -eq $backupDrive.Name) { $growth += $backupBytes }
     if ($serverDrive.AvailableFreeSpace -lt ($growth + 32MB)) { throw '检视服所在磁盘空间不足。' }
     if ($backupDrive.AvailableFreeSpace -lt ($backupBytes + 32MB)) { throw "临时备份所在磁盘空间不足：$archiveRoot" }
-    $batchName = "$build-" + [guid]::NewGuid().ToString('N')
     $archive = Join-Path $archiveRoot $batchName
     [IO.Directory]::CreateDirectory($archive) | Out-Null
     Write-Host "本次临时备份：$archive"
     $applied = [Collections.Generic.Stack[object]]::new()
+    [IO.File]::WriteAllText($marker,$archive)
     try {
         [IO.File]::WriteAllLines("$archive\files.txt", [string[]]@($entries | ForEach-Object { $_.Name }))
         $index = 0
@@ -210,6 +235,7 @@ try {
                 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($old)) | Out-Null
                 [IO.File]::Copy($e.To,$old)
                 if ((Get-Digest $old) -cne (Get-Digest $e.To)) { throw "临时备份校验失败：$($e.Name)" }
+                [IO.File]::AppendAllText("$archive\changes.txt","restore $($e.Name)`r`n")
                 $attrs = [IO.File]::GetAttributes($e.To)
                 $readOnly = $attrs -band [IO.FileAttributes]::ReadOnly
                 if ($readOnly) { [IO.File]::SetAttributes($e.To, ($attrs -bxor [IO.FileAttributes]::ReadOnly)) }
@@ -218,6 +244,8 @@ try {
                     throw
                 }
                 $e.HadOriginal = $true
+            } else {
+                [IO.File]::AppendAllText("$archive\changes.txt","create $($e.Name)`r`n")
             }
             $applied.Push($e)
             if ($e.From) {
@@ -229,6 +257,8 @@ try {
             }
         }
         if ((Get-SteamBuild) -ne $build) { throw '同步期间 Steam 版本发生变化，请重新运行。' }
+        Write-Host '正在启动本地测试地图，检查框架和饰品插件……'
+        Test-UpdatedServer $expected
     } catch {
         $failure = $_
         $unrestored = @()
@@ -247,12 +277,15 @@ try {
             } catch { $unrestored += $e.Name }
         }
         if ($unrestored.Count) { throw "更新失败：$failure。需要从 $archive 手动恢复：$($unrestored -join ', ')" }
-        Clear-UpdateBatch
+        [IO.File]::Delete($marker)
+        Clear-UpdateBatch $archiveRoot $batchName
         throw $failure
     } finally { Write-Progress -Activity '同步并校验 CS2 检视服' -Completed }
-    Clear-UpdateBatch
+    [IO.File]::Delete($marker)
+    Clear-UpdateBatch $archiveRoot $batchName
     Write-Host "更新完成，已校验 $($entries.Count) 个文件。现在可以启动检视。"
 } finally {
+    if ($stage -and [IO.Directory]::Exists($stage)) { Clear-UpdateBatch $archiveRoot $stageName }
     if ($owned) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
 }
