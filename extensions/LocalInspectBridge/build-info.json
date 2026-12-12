@@ -1,10 +1,10 @@
 {
-  "compiler": "PowerShell 7.6.9 Roslyn Add-Type",
-  "apiVersion": "1.0.380",
-  "sha256": "c41160d268466b01d30f1674253b688a3c31b21b47975022e3392b7bf58f54ae",
-  "version": "1.1.0",
-  "built": "2026-11-21",
-  "sourceSha256": "0afd8534fae2881ac1098a43d814659832d69ca685f159e84c2cc649c664df25",
+  "compiler": "PowerShell 7.7.0 Roslyn, CounterStrikeSharp .NET 10.0.3 references",
+  "apiVersion": "1.0.381",
+  "sha256": "ccaf9b1f50de649f72d402f320241180cbb253938be9b8d0aa58ad92af01fa4e",
+  "version": "1.1.1",
+  "built": "2026-12-12",
+  "sourceSha256": "bc4b2ab73b97753e7a4190f445fd658e61e428e4eda3235f93ddbbd9e9ffa45b",
   "weaponPaints": "build-472",
   "framework": ".NET 10"
 }

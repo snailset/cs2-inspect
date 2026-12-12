@@ -12,7 +12,24 @@ if($text -notmatch 'Game\s+csgo/addons/metamod'){
 }
 @{FollowCS2ServerGuidelines=$false;ServerLanguage='zh-cn';PluginHotReloadEnabled=$false}|ConvertTo-Json|Set-Content -LiteralPath "$css\configs\core.json" -Encoding utf8
 New-Item -ItemType Directory -Path "$css\configs\plugins\WeaponPaints" -Force|Out-Null
-@{ConfigVersion=10;SkinsLanguage='zh-CN';DatabaseHost='127.0.0.1';DatabasePort=3307;DatabaseUser='inspect';DatabasePassword=$secret.database.password;DatabaseName='cs2inspect';CmdRefreshCooldownSeconds=1;Website='http://127.0.0.1:17830';MenuType='selectable';Additional=@{KnifeEnabled=$true;GloveEnabled=$true;SkinEnabled=$true;AgentEnabled=$true;MusicEnabled=$false;PinsEnabled=$false;CommandWpEnabled=$true;ShowSkinImage=$false}}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath "$css\configs\plugins\WeaponPaints\WeaponPaints.json" -Encoding utf8
+$webPort = if ($settings.webPort) { $settings.webPort } else { 17830 }
+$pluginConfig = @{
+    ConfigVersion = 10
+    SkinsLanguage = 'zh-CN'
+    DatabaseHost = $secret.database.host
+    DatabasePort = $secret.database.port
+    DatabaseUser = $secret.database.user
+    DatabasePassword = $secret.database.password
+    DatabaseName = $secret.database.database
+    CmdRefreshCooldownSeconds = 1
+    Website = "http://127.0.0.1:$webPort"
+    MenuType = 'selectable'
+    Additional = @{
+        KnifeEnabled=$true; GloveEnabled=$true; SkinEnabled=$true; AgentEnabled=$true
+        MusicEnabled=$false; PinsEnabled=$false; CommandWpEnabled=$true; ShowSkinImage=$false
+    }
+}
+$pluginConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$css\configs\plugins\WeaponPaints\WeaponPaints.json" -Encoding utf8
 $cfg=@"
 hostname "Local CS2 Inspect"
 sv_lan 1

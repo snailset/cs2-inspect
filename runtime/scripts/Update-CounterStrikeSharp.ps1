@@ -28,21 +28,10 @@ function Save-CssPackage($release,[string]$directory) {
     $file = Join-Path $directory $release.Name
     $ProgressPreference = 'SilentlyContinue'
     Invoke-WebRequest $release.Url -UseBasicParsing -OutFile $file -TimeoutSec 180 -ErrorAction Stop
-    $stream = [IO.File]::OpenRead($file)
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { $hex = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
-    finally { $sha.Dispose(); $stream.Dispose() }
-    if ($hex -ine $release.Hash -or [IO.FileInfo]::new($file).Length -ne $release.Size) {
+    if ((Get-Digest $file) -ine $release.Hash -or [IO.FileInfo]::new($file).Length -ne $release.Size) {
         throw "官方安装包校验失败：$($release.Name)"
     }
     return $file
-}
-
-function Get-ZipDigest($entry) {
-    $stream = $entry.Open()
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { return [Convert]::ToBase64String($sha.ComputeHash($stream)) }
-    finally { $sha.Dispose(); $stream.Dispose() }
 }
 
 function Add-CssFiles($installed,$release,[string]$directory) {
@@ -71,20 +60,22 @@ function Add-CssFiles($installed,$release,[string]$directory) {
                 $seen[$rel] = $true
                 $target = Join-Path $cssRoot $rel
                 Assert-NoLink $target
+                $hash = ''
+                if ([IO.Directory]::Exists($target)) { throw "框架文件路径已被目录占用：$target" }
                 if ([IO.File]::Exists($target)) {
                     $hash = Get-Digest $target
-                    if ($hash -ceq (Get-ZipDigest $entry)) { continue }
+                    if ($hash -ceq (Get-StreamDigest $entry.Open())) { continue }
                     # The original 1.0.380 deployment ships one known gamedata overlay.
                     $knownOverlay = $installed -eq [version]'1.0.380' -and $rel -eq 'gamedata/gamedata.json' -and
-                        [BitConverter]::ToString([Convert]::FromBase64String($hash)).Replace('-','') -eq 'edad399385d8a441db282f2e6cf8eff1aa7af546a3bbc79f01750ac935ee9d73'
-                    if (!$knownOverlay -and (!$oldEntries.ContainsKey($name) -or $hash -cne (Get-ZipDigest $oldEntries[$name]))) {
+                        $hash -eq 'edad399385d8a441db282f2e6cf8eff1aa7af546a3bbc79f01750ac935ee9d73'
+                    if (!$knownOverlay -and (!$oldEntries.ContainsKey($name) -or $hash -cne (Get-StreamDigest $oldEntries[$name].Open()))) {
                         throw "发现本地自定义框架文件，本次尚未替换文件：$target"
                     }
                 }
                 $staged = Join-Path (Join-Path $directory 'new') $rel
                 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($staged)) | Out-Null
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$staged)
-                Add-Entry $staged $target ('server\game\csgo\' + $name.Replace('/','\')) $null
+                Add-Entry $staged $target ('server\game\csgo\' + $name.Replace('/','\')) $null $hash
             }
             foreach ($required in 'bin/win64/counterstrikesharp.dll','api/CounterStrikeSharp.API.dll','gamedata/gamedata.json') {
                 if (!$seen.ContainsKey($required)) { throw "官方包缺少组件：$required" }
@@ -121,11 +112,16 @@ function Test-UpdatedServer([version]$expected) {
             try { & $nodeExe "$base\web\rcon-cli.mjs" quit 2>$null | Out-Null } catch { Write-Verbose "$_" }
             foreach ($p in $game) { if (!$p.WaitForExit(10000)) { $p.Kill(); if (!$p.WaitForExit(10000)) { throw '测试服务端进程未退出。' } } }
         }
-        if (!$dbWasUp -and @(Get-Process -Name mariadbd -ErrorAction SilentlyContinue | Where-Object Path -eq $dbExe).Count) {
-            & $nodeExe "$base\web\shutdown.mjs" | Out-Null
-        }
         if (!$webWasUp) {
             Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.ExecutablePath -eq $nodeExe -and $_.CommandLine -like "*$base\web\server.mjs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId }
+        }
+        $database = @(Get-Process -Name mariadbd -ErrorAction SilentlyContinue | Where-Object Path -eq $dbExe)
+        if (!$dbWasUp -and $database.Count) {
+            & $nodeExe "$base\web\shutdown.mjs" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw '测试数据库正常关闭失败，请检查日志。' }
+            foreach ($process in $database) {
+                if (!$process.WaitForExit(20000)) { throw '数据库仍在保存数据，请稍后检查。' }
+            }
         }
     }
 }

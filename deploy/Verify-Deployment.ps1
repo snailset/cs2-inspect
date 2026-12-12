@@ -1,22 +1,47 @@
-﻿param([Parameter(Mandatory=$true)][string]$InstallRoot,[switch]$Online)
-$ErrorActionPreference='Stop'
-$base=(Resolve-Path -LiteralPath $InstallRoot).Path
-$settings=Get-Content -Encoding UTF8 -LiteralPath "$base\data\settings.json" -Raw|ConvertFrom-Json
-$expected=@('web\server.mjs','web\node_modules\mysql2\package.json','data\secrets.json','data\profile.json','data\mariadb\mysql','server\game\bin\win64\cs2.exe','server\game\csgo\addons\counterstrikesharp\plugins\LocalInspectBridge\LocalInspectBridge.dll','server\game\csgo\addons\counterstrikesharp\plugins\WeaponPaints\WeaponPaints.dll')
-foreach($relative in $expected){if(!(Test-Path -LiteralPath (Join-Path $base $relative))){throw "Missing installed file: $relative"}}
-$before=Get-Content -Encoding UTF8 -LiteralPath "$base\backups\original-game-hashes.json" -Raw|ConvertFrom-Json
-foreach($file in $before){if((Get-FileHash -LiteralPath (Join-Path $settings.sourceGamePath $file.relative)).Hash -ine $file.sha256){throw "Original game differs from installation baseline: $($file.relative). A Steam update also causes this."}}
-$cfg=Get-Content -Encoding UTF8 -LiteralPath "$base\server\game\csgo\cfg\inspect_server.cfg" -Raw
-if($cfg -notmatch '(?m)^sv_infinite_ammo 2\s*$' -or $cfg -notmatch '(?m)^sv_lan 1\s*$'){throw 'Reload/LAN configuration mismatch.'}
-$policy=New-Object -ComObject HNetCfg.FwPolicy2
-foreach($family in @('IPv4','IPv6')){
-    $rule=$policy.Rules.Item("CS2Inspect: block external $family")
-    $address=if($family -eq 'IPv4'){'0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255'}else{'::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'}
-    if(!$rule.Enabled -or $rule.Direction -ne 1 -or $rule.Action -ne 0 -or $rule.ApplicationName -ine "$base\server\game\bin\win64\cs2.exe" -or $rule.Profiles -ne 2147483647 -or $rule.Protocol -ne 256 -or $rule.RemoteAddresses -ine $address){throw "Firewall rule mismatch: $family"}
+﻿param([Parameter(Mandatory=$true)][string]$InstallRoot, [switch]$Online)
+$ErrorActionPreference = 'Stop'
+$install = (Resolve-Path -LiteralPath $InstallRoot).ProviderPath
+. "$install\scripts\Common.ps1"
+if ($base -ine $install) { throw '安装根目录与脚本路径不一致。' }
+$pluginRoot = 'server\game\csgo\addons\counterstrikesharp\plugins'
+$required = @(
+    'web\server.mjs', 'web\node_modules\mysql2\package.json', 'web\index.html', '使用说明.md',
+    'data\secrets.json', 'data\profile.json', 'data\mariadb\mysql', 'server\game\bin\win64\cs2.exe',
+    'scripts\Update-Game.ps1', 'scripts\Update-Files.ps1', 'scripts\Update-CounterStrikeSharp.ps1',
+    "$pluginRoot\LocalInspectBridge\LocalInspectBridge.dll", "$pluginRoot\WeaponPaints\WeaponPaints.dll"
+)
+foreach ($relative in $required) {
+    if (!(Test-Path -LiteralPath (Join-Path $base $relative))) { throw "缺少文件 $relative" }
 }
-if(@(Get-NetFirewallProfile|Where-Object {!$_.Enabled}).Count){throw 'A Windows firewall profile is disabled.'}
-Write-Host 'Files, original client hashes, reload configuration and firewall rules passed.'
-if($Online){
-    & "$base\tools\node-v24.22.3-win-x64\node.exe" "$base\web\verify-deployment.mjs"
-    if($LASTEXITCODE -ne 0){throw 'Online checks failed.'}
+if (Test-Path -LiteralPath "$base\backups\pending-game-update.txt") { throw '上次更新中断，请先检查恢复目录。' }
+
+# Steam may have updated since installation. Compare with this build's independent copy.
+$source = $settings.sourceGamePath
+$gameinfo = 'game\csgo\gameinfo.gi'
+$original = [IO.File]::ReadAllText((Join-Path $source $gameinfo))
+$local = [IO.File]::ReadAllText("$base\server\$gameinfo")
+$loader = '(?im)^[ \t]*Game[ \t]+csgo/addons/metamod\b'
+if ($original -match $loader -or [regex]::Matches($local, $loader).Count -ne 1) {
+    throw '请检查原版与检视服的 Metamod 加载路径。'
+}
+$reference = "$base\backups\gameinfo-upstream.gi"
+if (!(Test-Path -LiteralPath $reference)) { $reference = "$base\backups\server-gameinfo-original.gi" }
+if ([IO.File]::ReadAllText($reference) -cne $original) { throw 'gameinfo.gi 已更新，请运行更新检视服.cmd。' }
+foreach ($relative in 'game\csgo\steam.inf','game\bin\win64\cs2.exe','game\csgo\bin\win64\client.dll','game\csgo\bin\win64\server.dll') {
+    $current = (Get-FileHash -LiteralPath (Join-Path $source $relative)).Hash
+    $copy = (Get-FileHash -LiteralPath "$base\server\$relative").Hash
+    if ($current -ine $copy) { throw "Steam 与检视服的 $relative 不一致，请运行更新检视服.cmd。" }
+}
+$cfg = [IO.File]::ReadAllText("$base\server\game\csgo\cfg\inspect_server.cfg")
+if ($cfg -notmatch '(?m)^sv_infinite_ammo 2\s*$' -or $cfg -notmatch '(?m)^sv_lan 1\s*$') {
+    throw '检视服换弹或局域网配置不正确。'
+}
+Assert-InspectIsolation
+Write-Host '安装文件、当前游戏版本、关键文件哈希、服务端配置及防火墙检查通过。'
+if (Test-Path -LiteralPath "$base\backups\awaiting-game-validation.txt") {
+    Write-Host '文件已同步，等待下次启动时确认地图与插件。'
+}
+if ($Online) {
+    & $node "$base\web\verify-deployment.mjs"
+    if ($LASTEXITCODE -ne 0) { throw '在线验收未通过。' }
 }

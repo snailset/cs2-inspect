@@ -37,6 +37,7 @@ $freshGi = $vanilla + '   Game platform' + $nl
 $oldInf = "PatchVersion=1.1$nl" + "ServerVersion=11$nl"
 $newInf = "PatchVersion=1.2$nl" + "ServerVersion=12$nl"
 Put $updater ''
+Copy-Item -LiteralPath "$PSScriptRoot\..\runtime\scripts\Update-Files.ps1" -Destination "$base\scripts"
 Copy-Item -LiteralPath "$PSScriptRoot\..\runtime\scripts\Update-Game.ps1" -Destination $updater -Force
 $helper = Join-Path $base 'scripts\Update-CounterStrikeSharp.ps1'
 Copy-Item -LiteralPath "$PSScriptRoot\..\runtime\scripts\Update-CounterStrikeSharp.ps1" -Destination $helper
@@ -56,6 +57,10 @@ function Invoke-WebRequest($Uri,[switch]$UseBasicParsing,$OutFile,$TimeoutSec,$E
 }
 function Get-InstalledCssVersion($root) { [version][IO.File]::ReadAllText("$root\api\CounterStrikeSharp.API.dll") }
 function Test-UpdatedServer([version]$expected) {
+    if (Test-Path "$base\no-start") { throw 'deferred update attempted to start services' }
+    Confirm-InspectRuntime $expected
+}
+function Confirm-InspectRuntime([version]$expected) {
     if ((Get-InstalledCssVersion $cssRoot) -ne $expected -or (Test-Path "$base\fail-start")) { throw 'fixture startup failed' }
 }
 '@
@@ -130,6 +135,15 @@ Put "$css\$($parts[2])" 'custom gamedata'
 Expect-Failure { & $updater } '自定义框架文件'
 Assert-True ([IO.File]::ReadAllText("$css\$($parts[2])") -ceq 'custom gamedata') 'Custom gamedata overwritten'
 Put "$css\$($parts[2])" '1.0.380'
+# Local edits between download and replacement must survive preflight, even after staging.
+& {
+    function Write-Progress($Activity,$Status,$PercentComplete,[switch]$Completed) {
+        if ($Status -like '*gamedata.json') { Put "$css\gamedata\gamedata.json" 'newer local edit' }
+    }
+    Expect-Failure { & $updater } '框架文件发生变化'
+}
+Assert-True ([IO.File]::ReadAllText("$css\gamedata\gamedata.json") -ceq 'newer local edit') 'Lost framework edit made after preflight'
+Put "$css\gamedata\gamedata.json" '1.0.380'
 Put "$base\fail-start" ''
 Expect-Failure { & $updater } 'fixture startup failed'
 foreach ($part in $parts) { Assert-True ([IO.File]::ReadAllText("$css\$part") -ceq '1.0.380') "Rollback lost $part" }
@@ -141,6 +155,33 @@ foreach ($part in $protected) { Assert-True ([IO.File]::ReadAllText("$css\$part"
 Assert-True ([IO.File]::ReadAllText("$base\data\database\fixture.ibd") -ceq 'private data' -and [IO.File]::ReadAllText("$base\data\outfit-groups.json") -ceq 'fixture outfit') 'Lost user data'
 & $updater
 Assert-True (@(Get-ChildItem -Force $batches).Count -eq 1) 'Left download or archive after CSS update'
+
+# Deferred validation must retain old files until the first successful panel start.
+$awaiting = "$base\backups\awaiting-game-validation.txt"
+$pendingMarker = "$base\backups\pending-game-update.txt"
+Put "$base\no-start" ''
+Put "$source\$map" 'deferred map'
+Expect-Failure { & $updater -CheckOnly -DeferValidation } '只能选择一种'
+& $updater -DeferValidation
+$deferred = [IO.File]::ReadAllText($awaiting)
+Assert-True (([IO.File]::ReadAllText("$deferred\server\$map") -ceq 'new fixture map') -and !(Test-Path $pendingMarker)) 'Deferred upgrade lost recovery batch or still blocks startup'
+Assert-True ([IO.File]::ReadAllText("$server\$map") -ceq 'deferred map') 'Deferred update did not apply files'
+Expect-Failure { & $updater } '等待启动验证'
+& $updater -CheckOnly
+Put "$base\network-error" ''
+Put "$base\fail-start" ''
+Expect-Failure { & $updater -ConfirmDeferred } 'fixture startup failed'
+Assert-True ((Test-Path $awaiting) -and (Test-Path "$deferred\changes.txt")) 'Failed delayed startup destroyed backup'
+[IO.File]::Delete("$base\fail-start")
+Put $awaiting "$batches\another-batch"
+Expect-Failure { & $updater -ConfirmDeferred } '路径无效'
+Assert-True (Test-Path "$batches\another-batch\keep.txt") 'Altered marker deleted unrelated directory'
+Put $awaiting $deferred
+& $updater -ConfirmDeferred
+& $updater -ConfirmDeferred
+Assert-True (!(Test-Path $awaiting) -and !(Test-Path $deferred)) 'Successful validation retained its backup'
+[IO.File]::Delete("$base\network-error")
+[IO.File]::Delete("$base\no-start")
 
 # Hold the updated map open while the final version-file replacement fails.
 # Recovery must keep the original map available if it cannot put it back.
@@ -160,6 +201,6 @@ try {
     if ($locks.mapFile) { $locks.mapFile.Dispose() }
 }
 $retained = @(Get-ChildItem -LiteralPath $batches -Directory -Filter '1234-*')
-Assert-True ($retained.Count -eq 1 -and [IO.File]::ReadAllText((Join-Path $retained[0].FullName "server\$map")) -ceq 'new fixture map') 'Partial rollback lost the recovery copy'
+Assert-True ($retained.Count -eq 1 -and [IO.File]::ReadAllText((Join-Path $retained[0].FullName "server\$map")) -ceq 'deferred map') 'Partial rollback lost the recovery copy'
 Expect-Failure { & $updater } '上次更新中断'
-Write-Host 'PASS: verified update cleanup, rollback cleanup, recovery copy on blocked rollback, sibling preservation and idempotence.'
+Write-Host 'PASS: verified game and framework updates, concurrent edit protection, deferred validation, rollback, recovery and idempotence.'

@@ -22,5 +22,6 @@ foreach($setting in @('mp_warmup_online_enabled','mp_warmup_offline_enabled','mp
 if($cfg -notmatch '(?m)^mp_warmup_end\s*$'){throw 'Warmup end command missing.'}
 $wp=Get-Content -Encoding UTF8 -LiteralPath "$game\addons\counterstrikesharp\configs\plugins\WeaponPaints\WeaponPaints.json" -Raw|ConvertFrom-Json
 if($wp.DatabasePassword -ne $secrets.database.password){throw 'WeaponPaints database credentials mismatch.'}
+if($wp.DatabasePort -ne 13307 -or $wp.Website -ne 'http://127.0.0.1:17831'){throw 'Fixture would contact live services.'}
 if((Get-FileHash -LiteralPath $SourceGameInfo).Hash -ne $originalHash){throw 'Original gameinfo.gi changed.'}
 Write-Host 'Independent gameinfo edit, idempotence, generated credentials, reload and warmup settings passed.'

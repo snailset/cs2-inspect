@@ -1,6 +1,6 @@
 # 安装包缓存
 
-本机已复制本次下载的 9 个 ZIP，合计约 211.4 MiB。8 个用于安装，SteamCMD 是保留的可选引导包；当前推荐从本机 Steam 客户端复制游戏，不使用 SteamCMD。
+安装脚本使用版本清单中的 8 个必需包，游戏文件从本机 Steam 库复制。SteamCMD 为可选包。
 
 安装包被 `.gitignore` 排除，不进入 Git 历史。要离线携带这些包，请复制整个 `packages` 文件夹；Git clone 后请运行：
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
@@ -11,16 +12,17 @@ using CounterStrikeSharp.API.Core.Attributes;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Timers;
 
-[MinimumApiVersion(380)]
+[MinimumApiVersion(381)]
 public sealed class LocalInspectBridge : BasePlugin
 {
     public override string ModuleName => "LocalInspectBridge";
-    public override string ModuleVersion => "1.1.0";
+    public override string ModuleVersion => "1.1.1";
     public override string ModuleAuthor => "Local CS2 Inspect";
     public override string ModuleDescription => "Apply one local item after loading its data; preserve other equipment.";
     private const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
     private readonly Dictionary<string, Job> jobs = new();
-    private readonly Dictionary<ulong, string> pending = new();
+    // Only the owner in profile.json can submit jobs. Game state is owned by the server thread.
+    private Job? pending;
     private volatile bool loaded;
     private ulong allowedSteam;
     private static readonly HashSet<int> Pistols = new() { 1, 2, 3, 4, 30, 32, 36, 61, 63, 64 };
@@ -40,20 +42,22 @@ public sealed class LocalInspectBridge : BasePlugin
         public int appliedDef { get; set; }
         public int paint { get; set; }
         public int seed { get; set; }
-        public ulong Steam;
         public nint Pawn;
         public string PreviousSlot = "";
         public string PreviousName = "";
         public string TargetSlot = "";
         public string TargetName = "";
         public DateTime Created = DateTime.UtcNow;
+        public volatile string? ScheduleError;
     }
 
     public override void Load(bool hotReload)
     {
-        using var profile = JsonDocument.Parse(System.IO.File.ReadAllText(System.IO.Path.GetFullPath(System.IO.Path.Combine(ModuleDirectory, "../../../../../../../data/profile.json"))).TrimStart('\uFEFF'));
+        var path = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../../../../../../data/profile.json"));
+        using var profile = JsonDocument.Parse(File.ReadAllText(path).TrimStart('\uFEFF'));
         allowedSteam = ulong.Parse(profile.RootElement.GetProperty("steamId").GetString()!);
         loaded = true;
+        RegisterListener<Listeners.OnMapEnd>(OnMapEnd);
         AddCommand("inspect_apply", "Local console: apply one selected item", ApplyCommand);
         AddCommand("inspect_result", "Local console: query apply result", (caller, command) => {
             if (caller != null) return;
@@ -80,10 +84,34 @@ public sealed class LocalInspectBridge : BasePlugin
         });
     }
 
-    public override void Unload(bool hotReload) { loaded = false; pending.Clear(); }
+    public override void Unload(bool hotReload)
+    {
+        loaded = false;
+        pending = null;
+        jobs.Clear();
+    }
+
+    private void OnMapEnd()
+    {
+        // Map changes cancel both the work timers and their watchdog.
+        if (pending != null) EndJob(pending, "Map changed; apply again after spawning");
+    }
+
     private static int Definition(CBasePlayerWeapon? weapon) => weapon is { IsValid: true } ? weapon.AttributeManager.Item.ItemDefinitionIndex : 0;
     private static bool IsKnife(int def) => def == 42 || def == 59 || (def >= 500 && def <= 526);
-    private static string Slot(int def) => IsKnife(def) ? "slot3" : def == 31 ? "slot11" : Pistols.Contains(def) ? "slot2" : Primaries.Contains(def) ? "slot1" : def == 49 ? "slot5" : def == 44 ? "slot6" : def == 43 ? "slot7" : def == 45 ? "slot8" : def == 47 ? "slot9" : def == 46 || def == 48 ? "slot10" : "";
+    private static string Slot(int def) => def switch {
+        _ when IsKnife(def) => "slot3",
+        _ when Pistols.Contains(def) => "slot2",
+        _ when Primaries.Contains(def) => "slot1",
+        49 => "slot5",
+        44 => "slot6",
+        43 => "slot7",
+        45 => "slot8",
+        47 => "slot9",
+        46 or 48 => "slot10",
+        31 => "slot11",
+        _ => ""
+    };
     private static string RootMessage(Exception e) => (e is TargetInvocationException { InnerException: not null } invocation ? invocation.InnerException : e)!.Message;
     private static CCSPlayerController? Find(ulong steam) => Utilities.GetPlayers().FirstOrDefault(p => p.IsValid && !p.IsBot && p.SteamID == steam);
     private static bool Alive(CCSPlayerController? player) => player is { IsValid: true, PawnIsAlive: true } && player.PlayerPawn.Value is { IsValid: true, WeaponServices: not null };
@@ -103,12 +131,18 @@ public sealed class LocalInspectBridge : BasePlugin
         var type = AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("WeaponPaints.WeaponPaints", false)).LastOrDefault(t => t != null)
             ?? throw new InvalidOperationException("WeaponPaints is not loaded");
         var wp = new WP { Type = type };
-        wp.Instance = type.GetProperty("Instance", All)!.GetValue(null)!;
-        wp.Sync = type.GetField("WeaponSync", All)!.GetValue(null) ?? throw new InvalidOperationException("WeaponPaints database cache is not ready");
-        wp.ReadData = wp.Sync.GetType().GetMethod("GetPlayerData", All)!;
-        wp.Info = wp.ReadData.GetParameters()[0].ParameterType;
-        wp.Map = (IDictionary<int, string>)type.GetProperty("WeaponDefindex", All)!.GetValue(null)!;
-        if (wp.ReadData == null || wp.Instance == null) throw new InvalidOperationException("WeaponPaints API is incompatible");
+        wp.Instance = type.GetProperty("Instance", All)?.GetValue(null)
+            ?? throw new InvalidOperationException("WeaponPaints instance is not ready");
+        wp.Sync = type.GetField("WeaponSync", All)?.GetValue(null)
+            ?? throw new InvalidOperationException("WeaponPaints database cache is not ready");
+        wp.ReadData = wp.Sync.GetType().GetMethod("GetPlayerData", All)
+            ?? throw new InvalidOperationException("WeaponPaints.GetPlayerData is missing");
+        var parameters = wp.ReadData.GetParameters();
+        if (parameters.Length != 1 || !typeof(Task).IsAssignableFrom(wp.ReadData.ReturnType))
+            throw new InvalidOperationException("WeaponPaints.GetPlayerData is incompatible");
+        wp.Info = parameters[0].ParameterType;
+        wp.Map = type.GetProperty("WeaponDefindex", All)?.GetValue(null) as IDictionary<int, string>
+            ?? throw new InvalidOperationException("WeaponPaints item definitions are missing");
         return wp;
     }
 
@@ -132,40 +166,69 @@ public sealed class LocalInspectBridge : BasePlugin
             command.ReplyToCommand("INSPECT_ERROR invalid request"); return;
         }
         if (jobs.ContainsKey(id)) { command.ReplyToCommand("INSPECT_ACCEPTED " + id); return; }
-        if (pending.ContainsKey(steam)) { command.ReplyToCommand("INSPECT_ERROR player request is busy"); return; }
+        if (pending != null) { command.ReplyToCommand("INSPECT_ERROR player request is busy"); return; }
         var kind = command.GetArg(3);
         var player = Find(steam);
         if (!Alive(player)) { command.ReplyToCommand("INSPECT_ERROR choose a team and spawn first"); return; }
+        Job? job = null;
         try {
             var wp = Integration();
             var active = player!.PlayerPawn.Value!.WeaponServices!.ActiveWeapon.Value;
             var previousDef = Definition(active);
             if (kind == "current") { def = previousDef; kind = IsKnife(def) ? "knife" : "weapon"; }
-            if (kind != "agent" && (kind == "glove" ? !Gloves.Contains(def) : (!wp.Map.ContainsKey(def) && def != 42 && def != 59) || (kind == "knife" ? !IsKnife(def) : kind != "weapon" || IsKnife(def)))) {
+            var valid = kind switch {
+                "agent" => true,
+                "glove" => Gloves.Contains(def),
+                "knife" => IsKnife(def) && (def is 42 or 59 || wp.Map.ContainsKey(def)),
+                "weapon" => !IsKnife(def) && Slot(def) != "" && wp.Map.ContainsKey(def),
+                _ => false
+            };
+            if (!valid) {
                 command.ReplyToCommand("INSPECT_ERROR invalid item"); return;
             }
-            foreach (var old in jobs.Values.Where(j => j.status != "pending" && (DateTime.UtcNow - j.Created).TotalMinutes > 5).ToArray()) jobs.Remove(old.id);
-            var job = new Job { id = id, Steam = steam, Pawn = player.PlayerPawn.Value!.Handle, kind = kind, requestedDef = def,
-                previousDef = previousDef, PreviousSlot = Slot(previousDef), PreviousName = active?.DesignerName ?? "",
-                TargetSlot = kind == "glove" ? Slot(previousDef) : Slot(def), TargetName = kind == "agent" || kind == "glove" ? "" : kind == "knife" ? "weapon_knife" : wp.Map[def] };
-            jobs[id] = job; pending[steam] = id;
             var info = PlayerInfo(wp, player);
-            command.ReplyToCommand("INSPECT_ACCEPTED " + id);
-            AddTimer(12f, () => { if (job.status == "pending") Fail(job, "Timed out while applying item"); }, TimerFlags.STOP_ON_MAPCHANGE);
-            _ = Task.Run(async () => {
-                try {
-                    // Complete the SQL read before any entity is replaced. Never send a second refresh.
-                    await ((Task)wp.ReadData.Invoke(wp.Sync, new[] { info })!);
-                    if (loaded) Server.NextFrame(() => ApplyLoaded(job, wp));
-                } catch (Exception e) { if (loaded) Server.NextFrame(() => Fail(job, RootMessage(e))); }
+            var cutoff = DateTime.UtcNow.AddMinutes(-5);
+            foreach (var old in jobs.Values.Where(j => j.Created < cutoff).ToArray()) jobs.Remove(old.id);
+            job = new Job {
+                id = id, Pawn = player.PlayerPawn.Value!.Handle, kind = kind, requestedDef = def,
+                previousDef = previousDef, PreviousSlot = Slot(previousDef), PreviousName = active?.DesignerName ?? "",
+                TargetSlot = kind == "glove" ? Slot(previousDef) : Slot(def),
+                TargetName = kind switch { "knife" => "weapon_knife", "weapon" => wp.Map[def], _ => "" }
+            };
+            jobs[id] = job;
+            pending = job;
+            AddTimer(12f, () => Fail(job, job.ScheduleError ?? "Timed out while applying item"), TimerFlags.STOP_ON_MAPCHANGE);
+            _ = Task.Run(() => ReadAndApply(job, wp, info));
+        } catch (Exception e) {
+            if (job != null) Fail(job, RootMessage(e));
+            command.ReplyToCommand("INSPECT_ERROR " + RootMessage(e));
+            return;
+        }
+        command.ReplyToCommand("INSPECT_ACCEPTED " + id);
+    }
+
+    private async Task ReadAndApply(Job job, WP wp, object info)
+    {
+        string? error = null;
+        try {
+            await (Task)wp.ReadData.Invoke(wp.Sync, new[] { info })!;
+        } catch (Exception e) { error = RootMessage(e); }
+        if (!loaded) return;
+        try {
+            Server.NextFrame(() => {
+                if (error != null) Fail(job, error);
+                else ApplyLoaded(job, wp);
             });
-        } catch (Exception e) { command.ReplyToCommand("INSPECT_ERROR " + RootMessage(e)); }
+        } catch (Exception e) {
+            // If the frame queue is unavailable, the main-thread watchdog will report the error.
+            job.ScheduleError = RootMessage(e);
+        }
     }
 
     private CCSPlayerController? Current(Job job)
     {
-        if (!loaded || job.status != "pending") return null;
-        var player = Find(job.Steam);
+        if (!loaded || pending != job) return null;
+        var player = Find(allowedSteam);
         if (!Alive(player) || player!.PlayerPawn.Value!.Handle != job.Pawn) { Fail(job, "Player respawned or disconnected; apply again"); return null; }
         return player;
     }
@@ -179,7 +242,7 @@ public sealed class LocalInspectBridge : BasePlugin
                 job.appliedDef = job.requestedDef;
                 job.activeDef = Definition(player.PlayerPawn.Value!.WeaponServices!.ActiveWeapon.Value);
                 job.focus = "preserved";
-                job.status = "done"; pending.Remove(job.Steam);
+                EndJob(job);
                 return;
             }
             if (job.kind == "glove") {
@@ -212,8 +275,8 @@ public sealed class LocalInspectBridge : BasePlugin
             if (!string.IsNullOrEmpty(job.PreviousName) && job.PreviousSlot == job.TargetSlot) {
                 try { player.GiveNamedItem(job.PreviousName); } catch { }
             }
-            if (!string.IsNullOrEmpty(job.PreviousSlot)) player.ExecuteClientCommand(job.PreviousSlot);
             Fail(job, RootMessage(e));
+            if (!string.IsNullOrEmpty(job.PreviousSlot)) player.ExecuteClientCommand(job.PreviousSlot);
         }
     }
 
@@ -241,16 +304,24 @@ public sealed class LocalInspectBridge : BasePlugin
             var actual = job.kind == "glove" ? null : player.PlayerPawn.Value!.WeaponServices!.MyWeapons.Select(h => h.Value).FirstOrDefault(w => w is { IsValid: true } && Definition(w) == job.requestedDef);
             if (actual != null) { job.appliedDef = Definition(actual);job.paint = actual.FallbackPaintKit;job.seed = actual.FallbackSeed; }
             if (job.appliedDef != job.requestedDef) { Fail(job, "Selected weapon model was not confirmed");return; }
-            job.status = "done"; pending.Remove(job.Steam);
+            EndJob(job);
             Server.PrintToConsole($"[LocalInspect] applied once: def={job.requestedDef}, active={job.activeDef}, focus={job.focus}");
         } catch (Exception e) { Fail(job, RootMessage(e)); }
     }
 
+    private bool EndJob(Job job, string? error = null)
+    {
+        // A late completion or timeout must not release a newer request.
+        if (pending != job) return false;
+        job.status = error == null ? "done" : "error";
+        job.error = error ?? "";
+        pending = null;
+        return true;
+    }
+
     private void Fail(Job job, string message)
     {
-        if (job.status != "pending") return;
-        job.status = "error";job.error = message;pending.Remove(job.Steam);
-        Server.PrintToConsole("[LocalInspect] apply failed: " + message);
+        if (EndJob(job, message)) Server.PrintToConsole("[LocalInspect] apply failed: " + message);
     }
 
     private void InventoryCommand(CCSPlayerController? caller, CommandInfo command)

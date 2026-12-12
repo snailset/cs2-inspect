@@ -28,4 +28,6 @@ if($actual -ne $expected){throw 'Bridge relative profile path mismatch.'}
 if($LASTEXITCODE -ne 0){throw 'Outfit group checks failed.'}
 & $NodePath "$repo\tests\maps.mjs"
 if($LASTEXITCODE -ne 0){throw 'Map checks failed.'}
+& $NodePath "$repo\tests\editor.mjs"
+if($LASTEXITCODE -ne 0){throw 'Editor checks failed.'}
 Write-Host 'PowerShell/JavaScript syntax, bridge hashes and portable-path guards passed.'

@@ -31,6 +31,7 @@ function Read-DeploymentConfig([string]$ConfigPath) {
     }
     if(Test-PathOverlap $config.InstallRoot $RepoRoot){throw 'InstallRoot must be separate from the repository.'}
     if(Test-PathOverlap $config.InstallRoot $config.PackageRoot){throw 'InstallRoot must be separate from PackageRoot.'}
+    if(Test-PathOverlap $config.InstallRoot $config.TempRoot){throw 'InstallRoot must be separate from TempRoot for update recovery.'}
     foreach($relative in @('game\bin\win64\cs2.exe','game\csgo\gameinfo.gi','game\csgo\bin\win64\server.dll','game\csgo\bin\win64\client.dll')){
         if(!(Test-Path -LiteralPath (Join-Path $config.SourceGamePath $relative) -PathType Leaf)){throw "Missing original game file: $relative"}
     }

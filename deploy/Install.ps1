@@ -36,6 +36,7 @@ foreach($package in (Read-PackageLock).packages | Where-Object {$_.required}){
 foreach($override in $baseline.overrides){Copy-Item -LiteralPath (Join-Path $RepoRoot $override.file) -Destination (Join-Path $base $override.destination) -Force}
 Copy-Item -Path "$RepoRoot\runtime\*" -Destination $base -Recurse -Force
 Copy-Item -LiteralPath "$RepoRoot\docs\使用说明.md" -Destination "$base\使用说明.md"
+Copy-Item -LiteralPath "$RepoRoot\docs\迁移与维护.md" -Destination "$base\迁移与维护.md"
 New-Item -ItemType Directory -Path "$base\extensions\LocalInspectBridge" -Force | Out-Null
 Copy-Item -Path "$RepoRoot\extensions\LocalInspectBridge\*" -Destination "$base\extensions\LocalInspectBridge" -Recurse -Force
 $plugin="$base\server\game\csgo\addons\counterstrikesharp\plugins\LocalInspectBridge"
